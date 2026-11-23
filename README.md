@@ -67,6 +67,9 @@ https://linyougo-dev-d0gkgswl0504c86e2-1534792212.ap-shanghai.app.tcloudbase.com
 
 真机使用地图选点前，需要在微信公众平台开通 `wx.chooseLocation` 并在用户隐私保护指引中声明位置用途。
 
+> **位置接口只用 `wx.chooseLocation`（选门店）与 `wx.openLocation`（导航到门店）**，二者都不需要「持续定位」权限。
+> `wx.getLocation` / `wx.onLocationChange` / `wx.startLocationUpdate` / `wx.startLocationUpdateBackground` 本项目**零调用，也不需要申请**——后台「接口设置」里持续定位类条目的「审核不通过」属于历史申请，无运行时影响，不要去重复提交。
+
 `e2eTest` 和 `edgeTest` **默认禁用**：它们会清空该环境的订单、邀请、佣金、资金流水、店员与操作日志。确需运行时，临时把云函数环境变量 `ALLOW_SELF_TEST` 设为 `true`，跑完立即移除。未开启时接口返回 `SELF_TEST_DISABLED`，不会执行任何删除。
 
 > 关于身份：已接入**真实微信登录**，详见下一章。未配置 AppSecret 或登录失败时自动回退固定预览身份 `preview`，预览功能不会中断。
