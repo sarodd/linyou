@@ -14,6 +14,7 @@ const cloud = require('wx-server-sdk')
 const crypto = require('crypto')
 const https = require('https')
 const wxpay = require('./wxpay')
+const wxshipping = require('./wxshipping')
 // 说明：曾尝试换成 @cloudbase/node-sdk v4 瘦身，但其 API 与 wx-server-sdk 不兼容
 // （doc().get().data 变数组、update() 返回 {updated} 而非 {stats:{updated}}、写入不再包 {data}），
 // 全量迁移风险高于收益，故继续使用 wx-server-sdk，瘦身改走「剔除类型包」的方式。
@@ -1786,6 +1787,72 @@ async function staffOrders(event = {}) {
   return { ok: true, orders: list.data, storeIds: ids, limit }
 }
 
+// 核销（= 用户到店自提完成）后上报发货信息。
+// 不上报：这笔钱在微信侧一直冻结，无法结算；上报失败也不该挡住核销本身，
+// 所以这里只记录结果、返回状态，由后台「补报」兜底。
+async function reportShipping(order) {
+  if (!order) return { ok: false, code: 'NO_ORDER' }
+  // 演示支付没有真实支付单号，上报必然 10060001，直接跳过
+  if (order.paidSource !== 'wxpay') return { ok: false, code: 'NOT_REAL_PAY' }
+  const payerOpenid = bareOpenid(order.buyer)
+  if (!payerOpenid || payerOpenid.indexOf('o') !== 0) return { ok: false, code: 'BAD_OPENID' }
+  try {
+    const token = await getAccessToken()
+    const r = await wxshipping.uploadShipping(token, {
+      transactionId: order.transactionId,
+      outTradeNo: order.orderNo,
+      mchid: process.env.MCH_ID,
+      itemDesc: (order.goodsName || '到店自提商品') + '*1',
+      openid: payerOpenid,
+      shippedAt: order.verifiedAt || now()
+    })
+    await log('shipping_report', { orderId: order._id, ok: r.ok, code: r.code, errmsg: r.errmsg || '' })
+    // 上报成功才记账，补报时据此跳过已报过的单
+    if (r.ok) {
+      await db.collection(C.ORDER).doc(order._id).update({ data: { shippedAt: now() } }).catch(() => null)
+    }
+    return r
+  } catch (e) {
+    await log('shipping_report_error', { orderId: order._id, message: e.message })
+    return { ok: false, code: 'REQUEST_ERROR', message: e.message }
+  }
+}
+
+// 后台补报：把「已核销但还没上报发货信息」的真实支付单补上（上限 200 单）
+async function adminResendShipping(event) {
+  const limit = Math.min(Number((event && event.limit) || 50), 200)
+  const rs = await db.collection(C.ORDER)
+    .where({ status: 'verified', paidSource: 'wxpay' })
+    .orderBy('verifiedAt', 'desc').limit(limit).get()
+  const pending = (rs.data || []).filter((o) => !o.shippedAt)
+  const results = []
+  for (const o of pending) {
+    const r = await reportShipping(o)
+    results.push({ orderId: o._id, ok: r.ok, code: r.code || '' })
+  }
+  return { ok: true, scanned: (rs.data || []).length, pending: pending.length, reported: results.filter(r => r.ok).length, results }
+}
+
+// 只读诊断：发货信息管理是否已接入 / 交易结算确认是否完成。
+// 支付被平台限制时，这两项就是判断依据，故开放为无需登录的只读接口。
+async function shippingStatus() {
+  try {
+    const token = await getAccessToken()
+    const [managed, confirmed] = await Promise.all([
+      wxshipping.isTradeManaged(token),
+      wxshipping.isConfirmationCompleted(token)
+    ])
+    return {
+      ok: true,
+      isTradeManaged: !!(managed && managed.is_trade_managed),
+      isConfirmationCompleted: !!(confirmed && confirmed.is_trade_management_confirmation_completed),
+      raw: { managed, confirmed }
+    }
+  } catch (e) {
+    return { ok: false, code: 'REQUEST_ERROR', message: e.message }
+  }
+}
+
 async function staffVerify(event) {
   const staff = await isStaff()
   if (!staff) return { ok: false, code: 'NOT_STAFF' }
@@ -1798,12 +1865,15 @@ async function staffVerify(event) {
   if (!o.verifyCodeExpire || now() > o.verifyCodeExpire) return { ok: false, code: 'CODE_EXPIRED' }
 
   // CAS：核销只可成功一次
+  const verifiedAt = now()
   const r = await db.collection(C.ORDER).where({ _id: orderId, status: 'paid' }).update({
-    data: { status: 'verified', verifiedAt: now(), verifyCode: null }
+    data: { status: 'verified', verifiedAt, verifyCode: null }
   })
   if (r.stats.updated === 0) return { ok: false, code: 'ALREADY_VERIFIED' }
   await log('staffVerify', { orderId })
-  return { ok: true }
+  // 到店自提完成 -> 向微信上报发货信息（失败不影响核销，记 shipping 字段供排查）
+  const ship = await reportShipping(Object.assign({}, o, { status: 'verified', verifiedAt, verifyCode: null }))
+  return { ok: true, shipping: ship.ok ? 'reported' : (ship.code || 'skipped') }
 }
 
 async function staffCancel(event) {
@@ -2145,7 +2215,7 @@ exports.main = async (event) => {
     'adminPosterInit', 'adminPosterChunk', 'adminPosterMerge', 'adminResetPoster',
     'adminSaveStore', 'adminDeleteStore',
     'adminRevoke', 'adminListAdmins', 'adminCommissions', 'adminMarkRefund',
-    'adminRefund', 'adminSyncRefund',
+    'adminRefund', 'adminSyncRefund', 'adminResendShipping',
     'staffOrders', 'staffVerify', 'staffCancel', 'mockRefund',
     'seed', 'dashboard', 'ledger', 'e2eTest', 'edgeTest'
   ]
@@ -2206,6 +2276,8 @@ exports.main = async (event) => {
       case 'adminMarkRefund': return await adminMarkRefund(e)
       case 'adminRefund': return await adminRefund(e)
       case 'adminSyncRefund': return await adminSyncRefund(e)
+      case 'adminResendShipping': return await adminResendShipping(e)
+      case 'shippingStatus': return await shippingStatus()
       case 'createOrder': return await createOrder(e)
       case 'prepay': return await prepay(e)
       case 'payQuery': return await payQuery(e)
