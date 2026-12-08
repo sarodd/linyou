@@ -1,6 +1,13 @@
 <view class="page">
   <view wx:if="{{loading}}" class="loading">加载中…</view>
 
+  <!-- 兜底：链接参数丢失或邀请不存在时不能留一个白屏 -->
+  <view wx:if="{{!loading && !inv}}" class="empty">
+    <view class="empty-title">没有找到这个邀请</view>
+    <view class="empty-tip">可能是链接不完整，或订单还没入账</view>
+    <view class="empty-btn" bindtap="goOrders">查看我的订单</view>
+  </view>
+
   <block wx:if="{{!loading && inv}}">
     <view class="hero">
       <view class="hero-title">邀请进度</view>

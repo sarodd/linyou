@@ -1142,14 +1142,25 @@ async function payQuery(event) {
   const o = await findOrderAny(orderId)
   if (!o) return { ok: false, code: 'NOT_FOUND' }
   if (o.buyer !== oid) return { ok: false, code: 'FORBIDDEN' }
-  if (o.status !== 'pending_pay') return { ok: true, paid: true, status: o.status }
+  // 已支付分支必须带上 invitationId：微信回调通常比客户端查单更快，
+  // 走到这里时订单多半已是 paid。少了这个字段，前端会跳 ?id=undefined，
+  // 邀请页查不到就整页空白。
+  const invId = 'INV_' + o._id
+  if (o.status !== 'pending_pay') {
+    return { ok: true, paid: true, status: o.status, invitationId: invId }
+  }
   if (!wxpay.isConfigured()) return { ok: false, code: 'PAY_NOT_CONFIGURED' }
 
   try {
     const r = await wxpay.queryOrder(o.orderNo)
     if (r.trade_state === 'SUCCESS') {
       const s = await settlePaidOrder(o._id, { transactionId: r.transaction_id, source: 'wxpay_query' })
-      return { ok: true, paid: true, status: 'paid', settled: s.ok, invitationId: s.invitationId, code: s.code }
+      return {
+        ok: true, paid: true, status: 'paid', settled: s.ok,
+        // 结算若发现已被回调处理（PAY_ALREADY_PROCESSED）不会回带 id，这里兜底
+        invitationId: s.invitationId || invId,
+        code: s.code
+      }
     }
     return { ok: true, paid: false, tradeState: r.trade_state }
   } catch (e) {
@@ -1677,6 +1688,18 @@ async function adminSyncRefund(event) {
 }
 
 // ---------- 查询 ----------
+// 截止时间在库里是毫秒时间戳，直接丢给模板会显示成 1797601860000，用户看不懂。
+// 统一按北京时间格式化；已经是可读字符串时原样返回，避免误伤历史配置。
+function fmtDateTimeCN(ts) {
+  if (ts === null || ts === undefined || ts === '') return '不限'
+  const n = Number(ts)
+  if (!isFinite(n) || n <= 0) return String(ts)
+  const d = new Date(n + 8 * 3600 * 1000)
+  const p = (x) => (x < 10 ? '0' + x : '' + x)
+  return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) +
+    ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes())
+}
+
 async function getInvitation(event) {
   const key = event.code ? { code: String(event.code).toUpperCase() } : { _id: event.invitationId }
   const inv = await db.collection(C.INVITATION).where(key).get()
@@ -1697,8 +1720,9 @@ async function getInvitation(event) {
       target: i.target || i.targetSnapshot || (order && order.inviteTargetSnapshot) || act.inviteTarget || 3,
       status: i.status,
       shortfall: !!i.shortfall,
-      // 邀请截止同样以快照为准
-      inviteDeadline: i.deadlineSnapshot || act.inviteDeadline,
+      // 邀请截止同样以快照为准（Ts 保留原始值，供倒计时类逻辑使用）
+      inviteDeadline: fmtDateTimeCN(i.deadlineSnapshot || act.inviteDeadline),
+      inviteDeadlineTs: i.deadlineSnapshot || act.inviteDeadline || null,
       amountFen: (order && (order.priceFenSnapshot || order.amountFen)) || act.priceFen
     },
     // 脱敏：不返回 buyer openid、商户退款单号等内部字段

@@ -84,7 +84,13 @@ Page({
     if (!done) return
     // 归因已落到订单上，本地暂存可以清掉，避免影响下一单
     getApp().clearPendingInviteCode()
-    wx.redirectTo({ url: `/pages/invite/invite?id=${done.invitationId}` })
+    // 邀请 id 应该在查单结果里；万一缺失（老服务端/异常路径）就退到订单详情，
+    // 不能拿着 undefined 去跳邀请页，那会是一个白屏。
+    if (done.invitationId) {
+      wx.redirectTo({ url: `/pages/invite/invite?id=${done.invitationId}` })
+    } else {
+      wx.redirectTo({ url: `/pages/order-detail/order-detail?id=${res.order._id}` })
+    }
   },
 
   // 支付：优先真实微信支付，未配置则演示支付

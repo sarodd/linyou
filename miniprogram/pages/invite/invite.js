@@ -10,7 +10,10 @@ Page({
     shareText: ''
   },
   onLoad(options) {
-    const id = options.id || ''
+    // 参数缺失时 URL 里会变成字符串 "undefined"，必须当空处理，
+    // 否则会拿它去查接口，查不到就白屏。
+    const raw = (options && options.id) || ''
+    const id = (raw === 'undefined' || raw === 'null') ? '' : raw
     this.setData({ id })
     if (!id) { this.setData({ loading: false }); return }
     this.load()
