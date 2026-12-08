@@ -1098,9 +1098,8 @@ async function prepay(event) {
     }
   }
 
-  const doc = await db.collection(C.ORDER).doc(orderId).get().catch(() => null)
-  if (!doc || !doc.data) return { ok: false, code: 'NOT_FOUND' }
-  const o = doc.data
+  const o = await findOrderAny(orderId)
+  if (!o) return { ok: false, code: 'NOT_FOUND' }
   if (o.buyer !== oid) return { ok: false, code: 'FORBIDDEN' }
   if (o.status !== 'pending_pay') {
     return { ok: false, code: 'PAY_ALREADY_PROCESSED', status: o.status }
@@ -1115,10 +1114,10 @@ async function prepay(event) {
       attach: o._id
     })
     // 记下商户订单号：退款时必须用它，且必须与下单时完全一致
-    await db.collection(C.ORDER).doc(orderId).update({
+    await db.collection(C.ORDER).doc(o._id).update({
       data: { outTradeNo: o.orderNo, prepayAt: now() }
     }).catch(() => {})
-    await log('prepay', { orderId, outTradeNo: o.orderNo })
+    await log('prepay', { orderId: o._id, outTradeNo: o.orderNo })
     return { ok: true, payParams: wxpay.buildPayParams(prepayId), outTradeNo: o.orderNo }
   } catch (e) {
     // 身份指纹：微信只回一句「无效的 openid」，必须由我们自己带上「是哪个身份、从哪来的」，
@@ -1140,9 +1139,8 @@ async function payQuery(event) {
   const oid = openid()
   const { orderId } = event
   if (!orderId) return { ok: false, code: 'BAD_ORDER' }
-  const doc = await db.collection(C.ORDER).doc(orderId).get().catch(() => null)
-  if (!doc || !doc.data) return { ok: false, code: 'NOT_FOUND' }
-  const o = doc.data
+  const o = await findOrderAny(orderId)
+  if (!o) return { ok: false, code: 'NOT_FOUND' }
   if (o.buyer !== oid) return { ok: false, code: 'FORBIDDEN' }
   if (o.status !== 'pending_pay') return { ok: true, paid: true, status: o.status }
   if (!wxpay.isConfigured()) return { ok: false, code: 'PAY_NOT_CONFIGURED' }
@@ -1150,7 +1148,7 @@ async function payQuery(event) {
   try {
     const r = await wxpay.queryOrder(o.orderNo)
     if (r.trade_state === 'SUCCESS') {
-      const s = await settlePaidOrder(orderId, { transactionId: r.transaction_id, source: 'wxpay_query' })
+      const s = await settlePaidOrder(o._id, { transactionId: r.transaction_id, source: 'wxpay_query' })
       return { ok: true, paid: true, status: 'paid', settled: s.ok, invitationId: s.invitationId, code: s.code }
     }
     return { ok: true, paid: false, tradeState: r.trade_state }
@@ -1730,11 +1728,24 @@ async function getMyOrders(event = {}) {
   }
 }
 
+// 同一个订单有两个对外标识：数据库 _id（站内跳转用）和 orderNo（= out_trade_no，
+// 微信侧用）。微信「订单信息录入」的 path 里 ${商品订单号} 会被替换成 out_trade_no，
+// 所以要允许用单号打开详情，否则从微信订单消息进来只会看到「订单不存在」。
+async function findOrderAny(idOrNo) {
+  const key = String(idOrNo || '').trim()
+  if (!key) return null
+  const byId = (await db.collection(C.ORDER).doc(key).get().catch(() => ({ data: null }))).data
+  if (byId) return byId
+  const byNo = await db.collection(C.ORDER).where({ orderNo: key }).limit(1).get().catch(() => ({ data: [] }))
+  return (byNo.data && byNo.data[0]) ? byNo.data[0] : null
+}
+
 async function getOrderDetail(event) {
-  const o = (await db.collection(C.ORDER).doc(event.orderId).get()).data
+  const o = await findOrderAny(event.orderId)
   if (!o || o.buyer !== openid()) return { ok: false, code: 'FORBIDDEN' }
-  const inv = await db.collection(C.INVITATION).where({ orderId: event.orderId }).get()
-  const cm = await db.collection(C.COMMISSION).where({ orderId: event.orderId }).get()
+  const orderId = o._id
+  const inv = await db.collection(C.INVITATION).where({ orderId }).get()
+  const cm = await db.collection(C.COMMISSION).where({ orderId }).get()
   const c = cm.data[0]
   return {
     ok: true,
@@ -1749,11 +1760,11 @@ async function getOrderDetail(event) {
 
 // 生成短时核销码（服务端校验用，5 分钟有效）
 async function genVerifyCode(event) {
-  const o = (await db.collection(C.ORDER).doc(event.orderId).get()).data
+  const o = await findOrderAny(event.orderId)
   if (!o || o.buyer !== openid()) return { ok: false, code: 'FORBIDDEN' }
   if (o.status !== 'paid') return { ok: false, code: 'ORDER_NOT_PAYABLE' }
   const code = String(Math.floor(100000 + Math.random() * 900000))
-  await db.collection(C.ORDER).doc(event.orderId).update({
+  await db.collection(C.ORDER).doc(o._id).update({
     data: { verifyCode: code, verifyCodeExpire: now() + 5 * 60 * 1000 }
   })
   return { ok: true, code, expireAt: now() + 5 * 60 * 1000 }
@@ -1859,9 +1870,11 @@ async function shippingStatus() {
 async function staffVerify(event) {
   const staff = await isStaff()
   if (!staff) return { ok: false, code: 'NOT_STAFF' }
-  const { orderId, code } = event
-  const o = (await db.collection(C.ORDER).doc(orderId).get()).data
+  // 扫码载荷里的订单标识可能是 _id，也可能是 orderNo（从微信订单入口进来的页面），统一解析
+  const o = await findOrderAny(event.orderId)
   if (!o) return { ok: false, code: 'NOT_FOUND' }
+  const orderId = o._id
+  const { code } = event
   if (!staff.storeIds.includes(o.storeId)) return { ok: false, code: 'WRONG_STORE' }
   if (o.status !== 'paid') return { ok: false, code: 'ORDER_NOT_PAYABLE' }
   if (!o.verifyCode || o.verifyCode !== String(code)) return { ok: false, code: 'BAD_CODE' }
@@ -1882,10 +1895,9 @@ async function staffVerify(event) {
 async function staffCancel(event) {
   const staff = await isStaff()
   if (!staff) return { ok: false, code: 'NOT_STAFF' }
-  const { orderId } = event
-  const od = await db.collection(C.ORDER).doc(orderId).get().catch(() => null)
-  const o = od && od.data
+  const o = await findOrderAny(event.orderId)
   if (!o) return { ok: false, code: 'NOT_FOUND' }
+  const orderId = o._id
   if (!staff.storeIds.includes(o.storeId)) return { ok: false, code: 'WRONG_STORE' }
   if (o.status !== 'paid') return { ok: false, code: 'CANCEL_NOT_ALLOWED' }
 
