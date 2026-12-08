@@ -1838,14 +1838,17 @@ async function adminResendShipping(event) {
 async function shippingStatus() {
   try {
     const token = await getAccessToken()
+    // 用模块顶部的常量，不要直接读 process.env.WX_APPID：
+    // 线上该变量实际存成了 wX_APPID（大小写不一致），直接读 WX_APPID 会是 undefined。
+    const appid = WX_APPID
     const [managed, confirmed] = await Promise.all([
-      wxshipping.isTradeManaged(token),
-      wxshipping.isConfirmationCompleted(token)
+      wxshipping.isTradeManaged(token, appid),
+      wxshipping.isConfirmationCompleted(token, appid)
     ])
     return {
       ok: true,
       isTradeManaged: !!(managed && managed.is_trade_managed),
-      isConfirmationCompleted: !!(confirmed && confirmed.is_trade_management_confirmation_completed),
+      isConfirmationCompleted: !!(confirmed && (confirmed.completed === true || confirmed.is_trade_management_confirmation_completed === true)),
       raw: { managed, confirmed }
     }
   } catch (e) {

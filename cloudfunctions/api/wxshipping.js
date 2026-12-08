@@ -45,14 +45,14 @@ function rfc3339(ts) {
 
 const q = (token) => '?access_token=' + encodeURIComponent(token)
 
-// 是否已开通发货信息管理服务
-function isTradeManaged(token) {
-  return postJson('/wxa/sec/order/is_trade_managed' + q(token), {})
+// 是否已开通发货信息管理服务（必填 appid，缺了报 40097 请求参数非法）
+function isTradeManaged(token, appid) {
+  return postJson('/wxa/sec/order/is_trade_managed' + q(token), { appid: String(appid || '') })
 }
 
 // 是否已完成交易结算管理确认（即所有关联商户号都完成了订单管理授权或解绑）
-function isConfirmationCompleted(token) {
-  return postJson('/wxa/sec/order/is_trade_management_confirmation_completed' + q(token), {})
+function isConfirmationCompleted(token, appid) {
+  return postJson('/wxa/sec/order/is_trade_management_confirmation_completed' + q(token), { appid: String(appid || '') })
 }
 
 // 上报发货：logistics_type=4（用户自提），自提场景不需要物流单号与快递公司
