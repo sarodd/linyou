@@ -27,15 +27,10 @@ App({
     pendingInviteCode: ''
   },
   onLaunch: function (options) {
-    // 仍保留 wx.cloud.init，兼容将来微信侧开通云开发后的 callFunction 路径；
-    // 当前业务调用统一走 HTTP（见 utils/api.js），不依赖此处。
-    if (wx.cloud) {
-      try {
-        wx.cloud.init({ env: this.globalData.env, traceUser: true })
-      } catch (e) {
-        console.warn('wx.cloud.init skipped:', e.message)
-      }
-    }
+    // 不初始化云开发：本项目未开通云开发（未认证主体开通会报 -601055），
+    // 业务调用统一走 CloudBase HTTP 访问服务（见 utils/api.js）。
+    // 原先这里的 wx.cloud.init 会让失败请求触发 callFunction，并抛
+    // 「-501000 Environment not found」，把真正的错误原因盖掉，故移除。
     this.captureFromOptions(options)
   },
   // 小程序已在后台时，点分享卡片再次进入只会触发 onShow，不会走 onLaunch

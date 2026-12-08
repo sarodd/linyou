@@ -1,8 +1,7 @@
 // 云函数调用统一封装
 // 登录：wx.login -> code -> 云函数 code2session -> 自定义登录态 token
 //      登录不可用时自动回退 _testOpenid=preview，保证未配置 AppSecret 的预览仍可用
-// 主通道：wx.request -> CloudBase HTTP 访问服务（不依赖微信侧云开发开通）
-// 兜底：wx.cloud.callFunction（将来 AppID 开通云开发后自动可用）
+// 主通道（唯一通道）：wx.request -> CloudBase HTTP 访问服务（不依赖微信侧云开发开通）
 const app = () => getApp()
 const base = () => (app() && app().globalData && app().globalData.apiBase) || ''
 const previewId = () => (app() && app().globalData && app().globalData.previewOpenid) || 'preview'
@@ -100,7 +99,20 @@ function rawRequest(payload) {
         }
         resolve({ ok: false, code, message })
       },
-      fail: (err) => resolve({ ok: false, code: 'NETWORK_ERROR', message: err.errMsg || err.message || '网络连接失败' })
+      fail: (err) => {
+        const msg = (err && (err.errMsg || err.message)) || '网络连接失败'
+        // 真机最常见：服务器域名白名单没配。微信只回一句 url not in domain list，
+        // 这里补上要填的域名，否则用户只能靠猜。
+        if (/url not in domain list/i.test(msg)) {
+          const host = String(base()).replace(/^https?:\/\//, '').split('/')[0]
+          return resolve({
+            ok: false,
+            code: 'DOMAIN_NOT_CONFIGURED',
+            message: '未配置服务器域名：请在公众平台「开发管理 → 开发设置 → 服务器域名 → request 合法域名」添加 ' + host
+          })
+        }
+        resolve({ ok: false, code: 'NETWORK_ERROR', message: msg })
+      }
     })
   })
 }
@@ -114,6 +126,7 @@ function friendlyLoginError(r) {
     case 'WX_UNREACHABLE': return '云端无法访问微信接口：' + msg
     case 'WX_LOGIN_FAILED': return '微信拒绝登录（errcode ' + (r.wxErrcode || '-') + '）：' + msg
     case 'NETWORK_ERROR': return '无法连接云端，请检查 request 合法域名与网络：' + msg
+    case 'DOMAIN_NOT_CONFIGURED': return msg
     case 'PAYLOAD_TOO_LARGE': return '登录请求被拒：' + msg
     case 'HTTP_AUTH': return '云端拒绝访问：' + msg
     case 'SERVER_ERROR': return '云端服务异常：' + msg
@@ -191,31 +204,23 @@ async function httpCall(action, data = {}) {
   return rawRequest(payload)
 }
 
-function cloudCall(action, data = {}) {
-  if (!wx.cloud) return Promise.resolve({ ok: false, code: 'NO_CLOUD' })
-  return wx.cloud.callFunction({
-    name: 'api',
-    data: { action, ...data }
-  }).then(res => {
-    const r = res.result
-    if (r && typeof r === 'object' && r.ok === undefined) r.ok = true
-    return r
-  }).catch(err => ({
-    ok: false, code: 'NETWORK_ERROR', message: err.message
-  }))
+function cloudCall() {
+  // 保留名字供外部调用方判断，但本项目未开通云开发，永远不可用
+  return Promise.resolve({ ok: false, code: 'NO_CLOUD', message: '本项目未开通云开发，请使用 HTTP 通道' })
 }
 
-// 统一入口：HTTP 优先，只有网络层失败或服务端 5xx 时才回退云函数。
-// 413 / 401 / 403 属于明确的请求错误，回退云函数无意义且会掩盖真实原因。
+
+// 本项目只走 CloudBase HTTP 访问服务（未开通云开发，见 README）。
+// 早期这里有一段「HTTP 失败就回退 wx.cloud.callFunction」的兜底，
+// 但该回退必然失败（云开发未开通 → -501000 Environment not found），
+// 还会把真实原因（域名未配置）覆盖成一句吓人的 Environment not found。
+// 已删除，保持单一通道，报错才指向真正的故障点。
 const call = async (action, data = {}) => {
   let r = await httpCall(action, data)
   // 登录态失效：清除缓存后强制重新登录并重试一次
   if (r && r.code === 'NO_LOGIN') {
     clearLogin()
     r = await httpCall(action, data)
-  }
-  if (r && (r.code === 'NETWORK_ERROR' || r.code === 'HTTP_ERROR' || r.code === 'SERVER_ERROR')) {
-    return cloudCall(action, data)
   }
   return r
 }
